@@ -196,6 +196,7 @@ export const TOOLS = [
     description:
       'Run one inference paid PER CALL in BSV via x402 — no prepaid channel needed. You provide a funded BSV private key (wif or BSVKEY_WIF); the tool fetches the 402 quote, builds + signs a BSV payment, retries with X-PAYMENT, and returns the completion plus the on-chain settlement txid. Non-custodial: signing happens locally in this process, the key never leaves it. Needs @bsvkey/x402-bsv-client + @bsv/sdk (installed with this package). ' +
       'On failure returns isError "error: <code> (<status>): <message>". Codes: no_wif (no key given); verifier_missing (the two packages are not installed); ' +
+      'payment_refused (the quote is not bsv-p2pkh on an allowed network (BSVKEY_BSV_NETWORK, default bsv), or is above maxSats; nothing is signed or spent); ' +
       'payment_failed (402: the payment did not settle, e.g. the key address is unfunded or too low; nothing is spent); invalid_request (400: unknown model or bad input; nothing is spent); ' +
       'upstream_failed (502: the payment SETTLED but the model provider then failed; the text includes the settlement txid. There is no automatic refund: contact embryospace@gmail.com with that txid).',
     inputSchema: {
@@ -207,6 +208,7 @@ export const TOOLS = [
         maxTokens: { type: 'integer', description: 'Max output tokens.', default: 512 },
         webSearch: { type: 'boolean', description: 'Let the model search the live web (adds a per-search fee to the quote).', default: false },
         wif: { type: 'string', description: 'A funded BSV private key (WIF) to pay from. Omit to use BSVKEY_WIF. Never leaves this process.' },
+        maxSats: { type: 'integer', description: 'The most this call may pay, in satoshis. A higher quote is refused before anything is signed. Omit to use BSVKEY_MAX_SATS (default 100000000 = 1 BSV).' },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -217,6 +219,7 @@ export const TOOLS = [
     description:
       'Run one inference paid PER CALL in XRP on the XRP Ledger via x402. No channel needed. You provide an XRP wallet seed (xrpSeed or BSVKEY_XRP_SEED); the tool gets the 402 quote (exact drops, destination tag, signed quote; priced from the XRP Ledger\'s own XRP/RLUSD market), signs one XRP Payment for exactly that locally, and retries with X-PAYMENT. The broker checks the payment before broadcasting it, waits for validation (a few seconds), and returns the completion, the settlement tx hash, and a signed receipt. Non-custodial: the seed never leaves this process. The account keeps a 1 XRP reserve that cannot be spent. Needs the xrpl package (installed with this package). ' +
       'On failure returns isError "error: <code> (<status>): <message>". Codes: no_xrp_seed; xrpl_missing (npm i xrpl); node_too_old (xrp_infer needs Node 20.19+ or 22.12+); insufficient_xrp (the wallet cannot cover the quote above its reserve; nothing is spent); ' +
+      'payment_refused (the quote is not an XRP offer on an allowed network (BSVKEY_XRPL_NETWORK, default xrpl:0 mainnet), or is above maxDrops; no ledger is contacted, nothing is spent); ' +
       'payment_failed (402: the payment was refused before broadcast or did not settle; nothing is spent unless the text includes a settlement tx); invalid_request (400); ' +
       'upstream_failed (502: the payment SETTLED but the model provider then failed; the text includes the settlement tx. No automatic refund: contact embryospace@gmail.com with it).',
     inputSchema: {
@@ -227,6 +230,7 @@ export const TOOLS = [
         system: { type: 'string', description: 'Optional system prompt.' },
         maxTokens: { type: 'integer', description: 'Max output tokens.', default: 512 },
         xrpSeed: { type: 'string', description: 'A funded XRP wallet seed (s...). Omit to use BSVKEY_XRP_SEED. Never leaves this process.' },
+        maxDrops: { type: 'integer', description: 'The most this call may pay, in drops (1 XRP = 1000000). A higher quote is refused before any ledger is contacted. Omit to use BSVKEY_MAX_DROPS (default 20000000 = 20 XRP).' },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -252,6 +256,84 @@ function apiError(status, body, fallback) {
   const settlement = body?.x_bsv?.settlement;
   if (settlement) extras.push(`settlementTxid=${typeof settlement === 'string' ? settlement : JSON.stringify(settlement)} (payment settled; contact embryospace@gmail.com)`);
   return new Error(`${code} (${status}): ${typeof msg === 'string' ? msg : JSON.stringify(msg)}${extras.length ? ' [' + extras.join(', ') + ']' : ''}`);
+}
+
+// --- Per-call payment guards -------------------------------------------------
+// A 402 quote is written by the seller (or whatever sits between us and it), so
+// before any wallet lookup or signing the per-call tools check it against what
+// THIS client is set up to pay: scheme, network, asset, and a per-call maximum.
+// Anything else is refused, never paid as a fallback.
+//   BSVKEY_BSV_NETWORK   networks x402_infer pays on (comma list; default "bsv")
+//   BSVKEY_XRPL_NETWORK  networks xrp_infer pays on (comma list; default "xrpl:0")
+//   BSVKEY_MAX_SATS      most x402_infer pays for one call (default 1 BSV)
+//   BSVKEY_MAX_DROPS     most xrp_infer pays for one call (default 20 XRP)
+export const DEFAULT_MAX_SATS = 100_000_000;
+export const DEFAULT_MAX_DROPS = 20_000_000;
+const BSV_NETWORKS = ['bsv', 'bsv-testnet'];
+const XRPL_NODES = { 'xrpl:0': 'wss://xrplcluster.com', 'xrpl:1': 'wss://s.altnet.rippletest.net:51233' };
+const BSV_ADDR = { bsv: /^1[1-9A-HJ-NP-Za-km-z]{25,34}$/, 'bsv-testnet': /^[mn][1-9A-HJ-NP-Za-km-z]{25,34}$/ };
+const XRP_ADDR = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+
+function allowedNetworks(envName, dflt, known) {
+  const list = String(process.env[envName] || dflt).split(',').map((s) => s.trim()).filter(Boolean);
+  const bad = list.filter((n) => !known.includes(n));
+  if (bad.length) throw new Error(`invalid_request: ${envName} lists ${bad.join(', ')}; this client pays only on ${known.join(' or ')}`);
+  return list;
+}
+
+function perCallMax(argVal, envName, dflt, unit) {
+  const v = argVal ?? (process.env[envName] || dflt);
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`invalid_request: the per-call maximum (${envName} or argument) must be a positive whole number of ${unit}, got ${v}`);
+  return n;
+}
+
+// A whole, positive amount of base units, or null.
+function wholeAmount(v) {
+  const s = String(v ?? '');
+  if (!/^[1-9]\d*$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function offered(accepts) {
+  return accepts.map((a) => `${a?.scheme}/${a?.network}${a?.asset ? '/' + a.asset : ''}`).join(', ') || 'nothing';
+}
+
+// The one BSV offer x402_infer may pay, or a payment_refused error. Nothing is paid
+// and no wallet is looked up when this throws.
+export function pickBsvOffer(body, { networks = ['bsv'], maxSats = DEFAULT_MAX_SATS } = {}) {
+  const accepts = Array.isArray(body?.accepts) ? body.accepts : [];
+  const offer = accepts.find((a) => a && a.scheme === 'bsv-p2pkh' && networks.includes(a.network) && (a.asset === undefined || a.asset === 'BSV'));
+  if (!offer) throw new Error(`payment_refused (402): no offer this client may pay (bsv-p2pkh on ${networks.join(' or ')}, asset BSV); the gateway offered ${offered(accepts)}. Nothing was paid.`);
+  // Same amount field the payment builder reads (maxAmountRequired, else amount).
+  const sats = wholeAmount(offer.maxAmountRequired || offer.amount);
+  if (sats === null) throw new Error(`payment_refused (402): the offer's amount is not a whole number of satoshis (${offer.maxAmountRequired ?? offer.amount}). Nothing was paid.`);
+  if (sats > maxSats) throw new Error(`payment_refused (402): this call is quoted at ${sats} sats, above the per-call maximum of ${maxSats} sats (maxSats or BSVKEY_MAX_SATS). Nothing was paid.`);
+  if (!BSV_ADDR[offer.network].test(String(offer.payTo || ''))) throw new Error(`payment_refused (402): payTo ${offer.payTo} is not a ${offer.network} address. Nothing was paid.`);
+  return { offer, sats };
+}
+
+// The one XRP offer xrp_infer may pay, or a payment_refused error. Runs before the
+// tool connects to any XRP Ledger node.
+export function pickXrpOffer(body, { networks = ['xrpl:0'], maxDrops = DEFAULT_MAX_DROPS } = {}) {
+  const accepts = Array.isArray(body?.accepts) ? body.accepts : [];
+  const offer = accepts.find((a) => a && a.scheme === 'exact' && networks.includes(a.network) && XRPL_NODES[a.network] && (a.asset === undefined || a.asset === 'XRP'));
+  if (!offer) throw new Error(`payment_refused (402): no offer this client may pay (exact on ${networks.join(' or ')}, asset XRP); the gateway offered ${offered(accepts)}. Nothing was paid.`);
+  const drops = wholeAmount(offer.maxAmountRequired);
+  if (drops === null) throw new Error(`payment_refused (402): the offer's amount is not a whole number of drops (${offer.maxAmountRequired}). Nothing was paid.`);
+  if (drops > maxDrops) throw new Error(`payment_refused (402): this call is quoted at ${drops} drops (${drops / 1e6} XRP), above the per-call maximum of ${maxDrops} drops (maxDrops or BSVKEY_MAX_DROPS). Nothing was paid.`);
+  if (!XRP_ADDR.test(String(offer.payTo || ''))) throw new Error(`payment_refused (402): payTo ${offer.payTo} is not an XRP Ledger address. Nothing was paid.`);
+  const tag = offer.extra?.destinationTag;
+  if (!Number.isInteger(tag) || tag < 0 || tag > 0xffffffff) throw new Error('payment_refused (402): the offer has no valid destination tag, so the gateway could not match the payment. Nothing was paid.');
+  return { offer, drops, node: XRPL_NODES[offer.network] };
+}
+
+// True when an answer is really "payment required", whatever its HTTP status: an
+// x402 body (x402Version + accepts) or a PAYMENT-REQUIRED header (x402 v2).
+export function isPaymentRequired(body, headers) {
+  if (headers && typeof headers.get === 'function' && headers.get('payment-required')) return true;
+  return !!(body && typeof body === 'object' && body.x402Version !== undefined && Array.isArray(body.accepts));
 }
 
 async function callTool(name, args = {}) {
@@ -356,9 +438,24 @@ async function callTool(name, args = {}) {
           web_search: args.webSearch === true,
         }),
       };
-      const res = await x402.fetchWithX402(url, init, { wif });
+      const networks = allowedNetworks('BSVKEY_BSV_NETWORK', 'bsv', BSV_NETWORKS);
+      const maxSats = perCallMax(args.maxSats, 'BSVKEY_MAX_SATS', DEFAULT_MAX_SATS, 'satoshis');
+      let paid = false;
+      // Check the quote before the client looks up the wallet or signs, and hand the
+      // builder only the offer that passed, so it cannot fall back to another.
+      const paymentBuilder = (body402, key, opts) => {
+        const { offer } = pickBsvOffer(body402, { networks, maxSats });
+        paid = true;
+        return x402.buildX402Payment({ ...body402, accepts: [offer] }, key, { ...opts, networks, maxAmount: maxSats });
+      };
+      const res = await x402.fetchWithX402(url, init, { wif, paymentBuilder });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw apiError(res.status, data, `x402 inference failed (${res.status})`);
+      // A 2xx that still says "payment required" is not a completion.
+      if (isPaymentRequired(data, res.headers)) {
+        throw new Error(`payment_failed (${res.status}): the gateway answered ${res.status} with a payment-required body, not a completion. ${paid ? 'A payment was sent with this request; if it settled, contact embryospace@gmail.com.' : 'Nothing was paid.'}`);
+      }
+      if (!Array.isArray(data.choices)) throw new Error(`error (${res.status}): the gateway's answer has no completion (no choices). ${paid ? 'A payment was sent with this request; if it settled, contact embryospace@gmail.com.' : 'Nothing was paid.'}`);
       const settle = x402.readSettlement(res) || {};
       return {
         model: data.model || args.model,
@@ -383,6 +480,8 @@ async function callTool(name, args = {}) {
         throw new Error('xrpl_missing: pay-per-call in XRP needs the xrpl package. Install it: npm i xrpl');
       }
       const wallet = xrpl.Wallet.fromSeed(seed);
+      const xrpNetworks = allowedNetworks('BSVKEY_XRPL_NETWORK', 'xrpl:0', Object.keys(XRPL_NODES));
+      const maxDrops = perCallMax(args.maxDrops, 'BSVKEY_MAX_DROPS', DEFAULT_MAX_DROPS, 'drops');
       const url = `${BASE}/x402/xrp/chat/completions`;
       const reqBody = JSON.stringify({
         model: args.model || 'claude-haiku-4-5',
@@ -396,9 +495,10 @@ async function callTool(name, args = {}) {
       const r402 = await post();
       const j402 = await r402.json().catch(() => ({}));
       if (r402.status !== 402 || !j402.accepts) throw apiError(r402.status, j402, `quote failed (${r402.status})`);
-      const req = j402.accepts[0];
-      const wss = req.network === 'xrpl:1' ? 'wss://s.altnet.rippletest.net:51233' : 'wss://xrplcluster.com';
-      const client = new xrpl.Client(wss);
+      // Pick the offer by scheme, network, asset and per-call maximum before touching
+      // any ledger; the node follows from the network this client allows.
+      const { offer: req, drops, node } = pickXrpOffer(j402, { networks: xrpNetworks, maxDrops });
+      const client = new xrpl.Client(node);
       await client.connect();
       let signed;
       try {
@@ -406,9 +506,9 @@ async function callTool(name, args = {}) {
         const led = (await client.request({ command: 'server_info' })).result.info.validated_ledger;
         const reserve = Math.round((Number(led.reserve_base_xrp) + Number(info.OwnerCount || 0) * Number(led.reserve_inc_xrp)) * 1e6);
         const spendable = Number(info.Balance) - reserve - 20;
-        if (Number(req.maxAmountRequired) > spendable) throw new Error(`insufficient_xrp: this call costs ${Number(req.maxAmountRequired) / 1e6} XRP; ${wallet.classicAddress} can spend ${Math.max(0, spendable) / 1e6} XRP above its ${reserve / 1e6} XRP reserve. Nothing was spent.`);
+        if (drops > spendable) throw new Error(`insufficient_xrp: this call costs ${drops / 1e6} XRP; ${wallet.classicAddress} can spend ${Math.max(0, spendable) / 1e6} XRP above its ${reserve / 1e6} XRP reserve. Nothing was spent.`);
         if (wallet.classicAddress === req.payTo) throw new Error('payment_failed: this wallet is the one that receives payments, so it cannot pay itself. Use a different wallet. Nothing was spent.');
-        const prepared = await client.autofill({ TransactionType: 'Payment', Account: wallet.classicAddress, Destination: req.payTo, DestinationTag: req.extra.destinationTag, Amount: req.maxAmountRequired });
+        const prepared = await client.autofill({ TransactionType: 'Payment', Account: wallet.classicAddress, Destination: req.payTo, DestinationTag: req.extra.destinationTag, Amount: String(drops) });
         signed = wallet.sign(prepared);
       } catch (e) {
         if (/^insufficient_xrp/.test(e.message)) throw e;
@@ -424,6 +524,9 @@ async function callTool(name, args = {}) {
         // a refused or unvalidated payment's tx spent nothing.
         if (data && data.x_xrp && data.x_xrp.settlement) data.x_bsv = { settlement: data.x_xrp.settlement };
         throw apiError(res.status, data, `xrp inference failed (${res.status})`);
+      }
+      if (isPaymentRequired(data, res.headers) || !Array.isArray(data.choices)) {
+        throw new Error(`payment_failed (${res.status}): the gateway answered ${res.status} without a completion after the payment was sent. If it settled, contact embryospace@gmail.com.`);
       }
       return {
         model: data.model || args.model,

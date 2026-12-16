@@ -128,6 +128,10 @@ claude mcp add --transport http bsvkey-inference https://inference.bsvkey.com/mc
 | `BSVKEY_FUNDED_SATS` | — | The amount you funded your channel with on-chain. When set, receipts are verified against it instead of the broker-signed `fundedSats`. Optional; per-call `fundedSats`. |
 | `BSVKEY_XRP_SEED` | none | An XRP wallet seed for `xrp_infer`. Optional; can also be passed per call as `xrpSeed`. Never leaves this process. |
 | `BSVKEY_RECEIPT_STATE` | — | Path to a JSON file for persisting per-channel receipt continuity (seq + totals) across restarts. Optional; in-memory only if unset. |
+| `BSVKEY_MAX_SATS` | `100000000` (1 BSV) | The most `x402_infer` pays for one call. A higher quote is refused before the wallet is looked up or anything is signed. Per call: `maxSats`. |
+| `BSVKEY_MAX_DROPS` | `20000000` (20 XRP) | The most `xrp_infer` pays for one call. A higher quote is refused before any ledger is contacted. Per call: `maxDrops`. |
+| `BSVKEY_BSV_NETWORK` | `bsv` | Networks `x402_infer` pays on (`bsv`, `bsv-testnet`; comma list). An offer on any other network, scheme or asset is refused, never paid as a fallback. Set `bsv-testnet` for a self-hosted testnet gateway. |
+| `BSVKEY_XRPL_NETWORK` | `xrpl:0` | Networks `xrp_infer` pays on (`xrpl:0` mainnet, `xrpl:1` testnet; comma list). The ledger node follows from this, not from the quote. |
 
 ## Errors
 
@@ -147,7 +151,9 @@ error: <code> (<http status>): <message> [extra=value, ...]
 | `upstream_failed` | 502 | `infer` | The model provider failed | Nothing is charged; retry or pick another model |
 | `no_wif` | | `x402_infer` | No `wif` and no `BSVKEY_WIF` | Pass a funded key |
 | `verifier_missing` | | `x402_infer` | `@bsvkey/x402-bsv-client` / `@bsv/sdk` not installed | `npm i @bsvkey/x402-bsv-client @bsv/sdk` |
+| `payment_refused` | | `x402_infer`, `xrp_infer` | The quote isn't one this client pays: wrong scheme, network or asset, a bad `payTo`, or above `maxSats` / `maxDrops` | Nothing was signed or spent; check the gateway URL, or raise the maximum if the price is expected |
 | `payment_failed` | 402 | `x402_infer` | The payment didn't settle (e.g. the key's address is unfunded); extras give the `reason` | Fund the address; nothing was spent |
+| `payment_failed` | 2xx | `x402_infer`, `xrp_infer` | The gateway answered success with a payment-required body instead of a completion | The text says whether a payment was sent; if one settled, email embryospace@gmail.com |
 | `upstream_failed` | 502 | `x402_infer` | The payment **settled** but the provider then failed; extras give `settlementTxid` | No automatic refund: email embryospace@gmail.com with the txid |
 | `no_xrp_seed` | | `xrp_infer` | No `xrpSeed` and no `BSVKEY_XRP_SEED` | Pass a funded XRP seed |
 | `xrpl_missing` | | `xrp_infer` | The `xrpl` package isn't installed | `npm i xrpl` |
